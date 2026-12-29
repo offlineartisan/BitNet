@@ -14,6 +14,9 @@
 // lies in [-512, +508]. Accumulating 4 ops per QK_I2_S block across 16 blocks (64 ops)
 // stays within [-32768, +32512] = [INT16_MIN, INT16_MAX - 255] before widening to int32_t.
 #define QK_I2_S_AVX2_ACC16_BLOCKS 16
+#if defined(__AVXVNNI__) || (defined(__AVX512VNNI__) && defined(__AVX512VL__))
+#define BITNET_HAVE_AVX_VNNI 1
+#endif
 #elif defined(__ARM_NEON)
 #define QK_I2_S 64
 #endif
@@ -205,11 +208,69 @@ void ggml_vec_dot_i2_i8_s_1x1(int n, float * s, size_t bs, const void * vx, size
     const int8_t  *    y = (int8_t *)vy;
 
     const int nb = n / QK_I2_S;
+    const __m256i mask = _mm256_set1_epi8(0x03);
+#if defined(BITNET_HAVE_AVX_VNNI)
+    for (int row = 0; row < nrc; row++) {
+        __m256i accu0 = _mm256_setzero_si256();
+        __m256i accu1 = _mm256_setzero_si256();
+        __m256i accu2 = _mm256_setzero_si256();
+        __m256i accu3 = _mm256_setzero_si256();
+
+        const uint8_t * px = x + row * bx / 4;
+        const int8_t  * py = y;
+
+        int j = 0;
+        for (; j + 1 < nb; j += 2) {
+            __m256i a3 = _mm256_loadu_si256((const __m256i *)(px));
+            __m256i a2 = _mm256_and_si256(_mm256_srli_epi16(a3, 2), mask);
+            __m256i a1 = _mm256_and_si256(_mm256_srli_epi16(a3, 4), mask);
+            __m256i a0 = _mm256_and_si256(_mm256_srli_epi16(a3, 6), mask);
+            a3 = _mm256_and_si256(a3, mask);
+
+            __m256i b3 = _mm256_loadu_si256((const __m256i *)(px + 32));
+            __m256i b2 = _mm256_and_si256(_mm256_srli_epi16(b3, 2), mask);
+            __m256i b1 = _mm256_and_si256(_mm256_srli_epi16(b3, 4), mask);
+            __m256i b0 = _mm256_and_si256(_mm256_srli_epi16(b3, 6), mask);
+            b3 = _mm256_and_si256(b3, mask);
+
+            accu0 = _mm256_dpbusd_epi32(accu0, a0, _mm256_loadu_si256((const __m256i *)(py + 0)));
+            accu1 = _mm256_dpbusd_epi32(accu1, a1, _mm256_loadu_si256((const __m256i *)(py + 32)));
+            accu2 = _mm256_dpbusd_epi32(accu2, a2, _mm256_loadu_si256((const __m256i *)(py + 64)));
+            accu3 = _mm256_dpbusd_epi32(accu3, a3, _mm256_loadu_si256((const __m256i *)(py + 96)));
+
+            accu0 = _mm256_dpbusd_epi32(accu0, b0, _mm256_loadu_si256((const __m256i *)(py + 128)));
+            accu1 = _mm256_dpbusd_epi32(accu1, b1, _mm256_loadu_si256((const __m256i *)(py + 160)));
+            accu2 = _mm256_dpbusd_epi32(accu2, b2, _mm256_loadu_si256((const __m256i *)(py + 192)));
+            accu3 = _mm256_dpbusd_epi32(accu3, b3, _mm256_loadu_si256((const __m256i *)(py + 224)));
+
+            px += 64;
+            py += 256;
+        }
+        for (; j < nb; j++) {
+            __m256i a3 = _mm256_loadu_si256((const __m256i *)(px));
+            __m256i a2 = _mm256_and_si256(_mm256_srli_epi16(a3, 2), mask);
+            __m256i a1 = _mm256_and_si256(_mm256_srli_epi16(a3, 4), mask);
+            __m256i a0 = _mm256_and_si256(_mm256_srli_epi16(a3, 6), mask);
+            a3 = _mm256_and_si256(a3, mask);
+
+            accu0 = _mm256_dpbusd_epi32(accu0, a0, _mm256_loadu_si256((const __m256i *)(py + 0)));
+            accu1 = _mm256_dpbusd_epi32(accu1, a1, _mm256_loadu_si256((const __m256i *)(py + 32)));
+            accu2 = _mm256_dpbusd_epi32(accu2, a2, _mm256_loadu_si256((const __m256i *)(py + 64)));
+            accu3 = _mm256_dpbusd_epi32(accu3, a3, _mm256_loadu_si256((const __m256i *)(py + 96)));
+
+            px += 32;
+            py += 128;
+        }
+
+        __m256i accu = _mm256_add_epi32(_mm256_add_epi32(accu0, accu1), _mm256_add_epi32(accu2, accu3));
+        int sumi = hsum_i32_8(accu);
+        s[row] = (float)sumi;
+    }
+#else
     const int group16_num = nb / QK_I2_S_AVX2_ACC16_BLOCKS;
     const int la_num = nb % QK_I2_S_AVX2_ACC16_BLOCKS;
     const int groupla_num = la_num != 0 ? 1 : 0;
     
-    __m256i mask = _mm256_set1_epi8(0x03);
     __m256i one16 = _mm256_set1_epi16(1);
 
     // 处理多行，nrc表示要处理的行数
@@ -298,6 +359,7 @@ void ggml_vec_dot_i2_i8_s_1x1(int n, float * s, size_t bs, const void * vx, size
         int sumi = hsum_i32_8(accu);
         s[row] = (float)sumi;
     }
+#endif
 #elif defined(__ARM_NEON)
     const uint8_t *    x = (uint8_t *)vx;
     const int8_t  *    y = (int8_t *)vy;
@@ -421,11 +483,56 @@ void ggml_vec_dot_i2_i8_s_1x4_32W(int n, float * s, size_t bs, const void * vx, 
     const int8_t  *    y = (int8_t *)vy;
 
     const int nb = n / QK_I2_S;
+    const __m256i mask = _mm256_set1_epi8(0x03);
+#if defined(BITNET_HAVE_AVX_VNNI)
+    for (int row = 0; row < nrc; row += 4) {
+        __m256i accu0[4];
+        __m256i accu1[4];
+        for (int rb = 0; rb < 4; rb++) {
+            accu0[rb] = _mm256_setzero_si256();
+            accu1[rb] = _mm256_setzero_si256();
+        }
+        const uint8_t * px = x + row * bx / 4;
+        const int8_t  * py = y;
+
+        for (int j = 0; j < nb * 2; j++) {
+            __m256i y0 = _mm256_loadu_si256((const __m256i *)(py));
+            __m256i a3 = _mm256_loadu_si256((const __m256i *)(px));
+            __m256i a2 = _mm256_and_si256(_mm256_srli_epi16(a3, 2), mask);
+            __m256i a1 = _mm256_and_si256(_mm256_srli_epi16(a3, 4), mask);
+            __m256i a0 = _mm256_and_si256(_mm256_srli_epi16(a3, 6), mask);
+            a3 = _mm256_and_si256(a3, mask);
+
+            accu0[0] = _mm256_dpbusd_epi32(accu0[0], a0, y0);
+            accu0[1] = _mm256_dpbusd_epi32(accu0[1], a1, y0);
+            accu0[2] = _mm256_dpbusd_epi32(accu0[2], a2, y0);
+            accu0[3] = _mm256_dpbusd_epi32(accu0[3], a3, y0);
+
+            __m256i y1 = _mm256_loadu_si256((const __m256i *)(py + 32));
+            __m256i b3 = _mm256_loadu_si256((const __m256i *)(px + 32));
+            __m256i b2 = _mm256_and_si256(_mm256_srli_epi16(b3, 2), mask);
+            __m256i b1 = _mm256_and_si256(_mm256_srli_epi16(b3, 4), mask);
+            __m256i b0 = _mm256_and_si256(_mm256_srli_epi16(b3, 6), mask);
+            b3 = _mm256_and_si256(b3, mask);
+
+            accu1[0] = _mm256_dpbusd_epi32(accu1[0], b0, y1);
+            accu1[1] = _mm256_dpbusd_epi32(accu1[1], b1, y1);
+            accu1[2] = _mm256_dpbusd_epi32(accu1[2], b2, y1);
+            accu1[3] = _mm256_dpbusd_epi32(accu1[3], b3, y1);
+
+            px += 64;
+            py += 64;
+        }
+        for (int rb = 0; rb < 4; rb++) {
+            int sumi = hsum_i32_8(_mm256_add_epi32(accu0[rb], accu1[rb]));
+            s[row + rb] = (float)sumi;
+        }
+    }
+#else
     const int group16_num = nb / QK_I2_S_AVX2_ACC16_BLOCKS;
     const int la_num = nb % QK_I2_S_AVX2_ACC16_BLOCKS;
     const int groupla_num = la_num != 0 ? 1 : 0;
 
-    const __m256i mask = _mm256_set1_epi8(0x03);
     const __m256i one16 = _mm256_set1_epi16(1);
 
     // 处理多行，nrc表示要处理的行数
@@ -508,6 +615,7 @@ void ggml_vec_dot_i2_i8_s_1x4_32W(int n, float * s, size_t bs, const void * vx, 
             s[row + rb] = (float)sumi;
         }
     }
+#endif
 #elif defined(__ARM_NEON)
 
 #endif
@@ -519,11 +627,65 @@ void ggml_vec_dot_i2_i8_s_1xN(int n, float * s, size_t bs, const void * vx, size
     const int8_t  *    y = (int8_t *)vy;
 
     const int nb = n / QK_I2_S;
+    const __m256i mask = _mm256_set1_epi8(0x03);
+#if defined(BITNET_HAVE_AVX_VNNI)
+    for (int row = 0; row < nrc; row += PARALLEL_SIZE) {
+        __m256i accu0[PARALLEL_SIZE];
+#if PARALLEL_SIZE <= 4
+        __m256i accu1[PARALLEL_SIZE];
+#endif
+        const uint8_t * px[PARALLEL_SIZE];
+        for (int rb = 0; rb < PARALLEL_SIZE; rb++) {
+            accu0[rb] = _mm256_setzero_si256();
+#if PARALLEL_SIZE <= 4
+            accu1[rb] = _mm256_setzero_si256();
+#endif
+            px[rb] = x + (row + rb) * bx / 4;
+        }
+        const int8_t * py = y;
+
+        for (int j = 0; j < nb; j++) {
+            __m256i yq8_0 = _mm256_loadu_si256((const __m256i *)(py));
+            __m256i yq8_1 = _mm256_loadu_si256((const __m256i *)(py + 32));
+            __m256i yq8_2 = _mm256_loadu_si256((const __m256i *)(py + 64));
+            __m256i yq8_3 = _mm256_loadu_si256((const __m256i *)(py + 96));
+
+            for (int rb = 0; rb < PARALLEL_SIZE; rb++) {
+                __m256i xq8_3 = _mm256_loadu_si256((const __m256i *)(px[rb]));
+                __m256i xq8_2 = _mm256_and_si256(_mm256_srli_epi16(xq8_3, 2), mask);
+                __m256i xq8_1 = _mm256_and_si256(_mm256_srli_epi16(xq8_3, 4), mask);
+                __m256i xq8_0 = _mm256_and_si256(_mm256_srli_epi16(xq8_3, 6), mask);
+                xq8_3 = _mm256_and_si256(xq8_3, mask);
+
+#if PARALLEL_SIZE <= 4
+                accu0[rb] = _mm256_dpbusd_epi32(accu0[rb], xq8_0, yq8_0);
+                accu1[rb] = _mm256_dpbusd_epi32(accu1[rb], xq8_1, yq8_1);
+                accu0[rb] = _mm256_dpbusd_epi32(accu0[rb], xq8_2, yq8_2);
+                accu1[rb] = _mm256_dpbusd_epi32(accu1[rb], xq8_3, yq8_3);
+#else
+                accu0[rb] = _mm256_dpbusd_epi32(accu0[rb], xq8_0, yq8_0);
+                accu0[rb] = _mm256_dpbusd_epi32(accu0[rb], xq8_1, yq8_1);
+                accu0[rb] = _mm256_dpbusd_epi32(accu0[rb], xq8_2, yq8_2);
+                accu0[rb] = _mm256_dpbusd_epi32(accu0[rb], xq8_3, yq8_3);
+#endif
+                px[rb] += 32;
+            }
+            py += 128;
+        }
+        for (int rb = 0; rb < PARALLEL_SIZE; rb++) {
+#if PARALLEL_SIZE <= 4
+            int sumi = hsum_i32_8(_mm256_add_epi32(accu0[rb], accu1[rb]));
+#else
+            int sumi = hsum_i32_8(accu0[rb]);
+#endif
+            s[row + rb] = (float)sumi;
+        }
+    }
+#else
     const int group16_num = nb / QK_I2_S_AVX2_ACC16_BLOCKS;
     const int la_num = nb % QK_I2_S_AVX2_ACC16_BLOCKS;
     const int groupla_num = la_num != 0 ? 1 : 0;
 
-    const __m256i mask = _mm256_set1_epi8(0x03);
     const __m256i one16 = _mm256_set1_epi16(1);
 
     // 处理多行，nrc表示要处理的行数
@@ -635,6 +797,7 @@ void ggml_vec_dot_i2_i8_s_1xN(int n, float * s, size_t bs, const void * vx, size
             s[row + rb] = (float)sumi;
         }
     }
+#endif
 #elif defined(__ARM_NEON)
     const uint8_t *    x = (uint8_t *)vx;
     const int8_t  *    y = (int8_t *)vy;
@@ -798,11 +961,62 @@ void ggml_vec_dot_i2_i8_s_Nx1(int n, float * s, size_t bs, const void * vx, size
     const int8_t  *    y = (int8_t *)vy;
 
     const int nb = n / QK_I2_S;
+    const __m256i mask = _mm256_set1_epi8(0x03);
+#if defined(BITNET_HAVE_AVX_VNNI)
+    for (int col = 0; col < nrc; col += PARALLEL_SIZE) {
+        __m256i accu0[PARALLEL_SIZE];
+#if PARALLEL_SIZE <= 4
+        __m256i accu1[PARALLEL_SIZE];
+#endif
+        for (int iy = 0; iy < PARALLEL_SIZE; iy++) {
+            accu0[iy] = _mm256_setzero_si256();
+#if PARALLEL_SIZE <= 4
+            accu1[iy] = _mm256_setzero_si256();
+#endif
+        }
+
+        const uint8_t * px = x;
+        const int8_t  * py = y + col * by;
+
+        for (int j = 0; j < nb; j++) {
+            __m256i xq8   = _mm256_loadu_si256((const __m256i *)(px));
+            __m256i xq8_3 = _mm256_and_si256(xq8, mask);
+            __m256i xq8_2 = _mm256_and_si256(_mm256_srli_epi16(xq8, 2), mask);
+            __m256i xq8_1 = _mm256_and_si256(_mm256_srli_epi16(xq8, 4), mask);
+            __m256i xq8_0 = _mm256_and_si256(_mm256_srli_epi16(xq8, 6), mask);
+
+            for (int iy = 0; iy < PARALLEL_SIZE; iy++) {
+#if PARALLEL_SIZE <= 4
+                accu0[iy] = _mm256_dpbusd_epi32(accu0[iy], xq8_0, _mm256_loadu_si256((const __m256i *)(py + 0 * 32 + iy * by)));
+                accu1[iy] = _mm256_dpbusd_epi32(accu1[iy], xq8_1, _mm256_loadu_si256((const __m256i *)(py + 1 * 32 + iy * by)));
+                accu0[iy] = _mm256_dpbusd_epi32(accu0[iy], xq8_2, _mm256_loadu_si256((const __m256i *)(py + 2 * 32 + iy * by)));
+                accu1[iy] = _mm256_dpbusd_epi32(accu1[iy], xq8_3, _mm256_loadu_si256((const __m256i *)(py + 3 * 32 + iy * by)));
+#else
+                accu0[iy] = _mm256_dpbusd_epi32(accu0[iy], xq8_0, _mm256_loadu_si256((const __m256i *)(py + 0 * 32 + iy * by)));
+                accu0[iy] = _mm256_dpbusd_epi32(accu0[iy], xq8_1, _mm256_loadu_si256((const __m256i *)(py + 1 * 32 + iy * by)));
+                accu0[iy] = _mm256_dpbusd_epi32(accu0[iy], xq8_2, _mm256_loadu_si256((const __m256i *)(py + 2 * 32 + iy * by)));
+                accu0[iy] = _mm256_dpbusd_epi32(accu0[iy], xq8_3, _mm256_loadu_si256((const __m256i *)(py + 3 * 32 + iy * by)));
+#endif
+            }
+
+            px += 32;
+            py += 128;
+        }
+
+        for (int iy = 0; iy < PARALLEL_SIZE; iy++) {
+#if PARALLEL_SIZE <= 4
+            int sumi = hsum_i32_8(_mm256_add_epi32(accu0[iy], accu1[iy]));
+#else
+            int sumi = hsum_i32_8(accu0[iy]);
+#endif
+            s[(col + iy) * bs] = (float)sumi;
+        }
+    }
+#else
     const int group16_num = nb / QK_I2_S_AVX2_ACC16_BLOCKS;
     const int la_num = nb % QK_I2_S_AVX2_ACC16_BLOCKS;
     const int groupla_num = la_num != 0 ? 1 : 0;
 
-    __m256i mask = _mm256_set1_epi8(0x03);
     __m256i one16 = _mm256_set1_epi16(1);
 
     for (int col = 0; col < nrc; col += PARALLEL_SIZE) {
@@ -889,6 +1103,7 @@ void ggml_vec_dot_i2_i8_s_Nx1(int n, float * s, size_t bs, const void * vx, size
             s[(col + iy) * bs] = (float)sumi;
         }
     }
+#endif
 #elif defined(__ARM_NEON)
     const uint8_t *    x = (uint8_t *)vx;
     const int8_t  *    y = (int8_t *)vy;
